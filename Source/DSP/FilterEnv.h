@@ -1,4 +1,5 @@
 #pragma once
+#include <juce_core/juce_core.h>
 #include <cmath>
 
 // TPT state-variable filter with LP12/HP12/BP12 taps.
@@ -105,7 +106,7 @@ public:
                 if (decPos >= 1.0f) { level = s; stage = Sustain; }
                 break;
             }
-            case Sustain: level = s; break;
+            case Sustain: level += (s - level) * float (1.0 - std::exp (-1.0 / (0.010 * fs))); break; // live knob: ~10 ms glide, never a step
             case Release: {
                 // exponential to silence: hits -62 dB at t ~= r
                 float c = 1.0f - std::exp (-7.13f / (r * (float) fs));
@@ -164,7 +165,9 @@ public:
     }
 
 private:
-    void pickRandom() { target = (float) rand() / RAND_MAX * 2.0f - 1.0f; if (phase == 0.0) current = target; }
+    // own generator: glibc rand() takes a global lock and shares its state with the host
+    void pickRandom() { target = rng.nextFloat() * 2.0f - 1.0f; if (phase == 0.0) current = target; }
+    juce::Random rng;
     double fs = 44100.0, phase = 0.0;
     float current = 0.0f, target = 1.0f;
 };

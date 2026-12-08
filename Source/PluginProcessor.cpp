@@ -325,14 +325,16 @@ VoiceParams NanoFrogProcessor::collectVoiceParams (int timbre)
     {
         // Digital selector 0..127 = factory DIGITAL, 128..191 = USER 01..64.
         int bc = bankCount.load();
+        const int ba = bankActive.load();
+        bankSeen.store (ba); // the writer may only reuse the other buffer once this matches
         if (bc > 0)
         {
             int b1 = p.osc1Digital >= 128 ? p.osc1Digital - 128 : p.osc1Digital;
             int b2 = p.osc2Digital >= 128 ? p.osc2Digital - 128 : p.osc2Digital;
             if (p.osc1Wave == 6 || p.osc1Wave == 4)
-                p.userTable = bankMip[bankActive.load()][juce::jlimit (0, bc - 1, b1)];
+                p.userTable = bankMip[ba][juce::jlimit (0, bc - 1, b1)];
             if (p.osc2Wave == 6 || p.osc2Wave == 4)
-                p.userTable2 = bankMip[bankActive.load()][juce::jlimit (0, bc - 1, b2)];
+                p.userTable2 = bankMip[ba][juce::jlimit (0, bc - 1, b2)];
         }
     }
     return p;
@@ -495,6 +497,9 @@ void NanoFrogProcessor::handleMidi (const juce::MidiMessage& m)
     else if (m.isNoteOff())
     {
         int n = m.getNoteNumber();
+        // arp: with the pedal down a released key stays in the pattern (the
+        // pedal used to be ignored), until the pedal comes up
+        if (blockArpOn && sustainPedal > 0.5f) { sustainHeld[n] = 1; return; }
         heldNotes.erase (std::remove (heldNotes.begin(), heldNotes.end(), n), heldNotes.end());
         // Arp notes are released by the arp clock itself (arpTick).
         if (! blockArpOn)
@@ -533,6 +538,13 @@ void NanoFrogProcessor::handleMidi (const juce::MidiMessage& m)
             sustainPedal = down ? 1.0f : 0.0f;
             if (! down)
             {
+                if (blockArpOn) // pedal-held arp keys leave the pattern now
+                    for (int i = 0; i < 128; ++i)
+                        if (sustainHeld[i] != 0)
+                        {
+                            heldNotes.erase (std::remove (heldNotes.begin(), heldNotes.end(), i), heldNotes.end());
+                            sustainHeld[i] = 0;
+                        }
                 for (int i = 0; i < 128; ++i)
                 {
                     if (sustainHeld[i] != 0
@@ -626,7 +638,7 @@ void NanoFrogProcessor::arpFireStep()
     }
     else
     {
-        int idx = (mode == 4) ? (int) (rand() % pattern.size()) : arp.step;
+        int idx = (mode == 4) ? arpRng.nextInt ((int) pattern.size()) : arp.step;
         int nn = juce::jlimit (0, 127, pattern[(size_t) idx]);
         for (int t = 0; t < 2; ++t)
         {
@@ -871,13 +883,17 @@ void NanoFrogProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     float out = pv (apvts, "output_level");
     bool limOn = pv (apvts, "limiter") > 0.5f;
     // master: output level -> DC / subsonic cleanup (12 Hz one-pole) -> idle
-    // gate (6 s after the last voice, ramp to digital zero) -> lookahead
-    // limiter (-0.3 dBFS ceiling, same lookahead when off)
+    // gate (no voice AND 1 s below -90 dBFS, FX tails included; then ramp to
+    // digital zero and clear the FX) -> lookahead limiter (-0.3 dBFS ceiling,
+    // same lookahead when off)
     bool anyActive = false;
     for (int t = 0; t < 2 && ! anyActive; ++t)
         for (auto& v : voices[t]) if (v.isActive()) { anyActive = true; break; }
-    if (anyActive) idleSamples = 0; else idleSamples += n;
-    const bool shouldClose = idleSamples > (int) (6.0 * fs);
+    float blockPeak = 0.0f;
+    for (int i = 0; i < n; ++i) blockPeak = juce::jmax (blockPeak, std::abs (L[i] * out), std::abs (Rp[i] * out));
+    if (anyActive || blockPeak > 3.2e-5f) idleSamples = 0; else idleSamples += n;
+    const bool shouldClose = idleSamples > (int) (1.0 * fs);
+    const bool gateWasOpen = gateG > 0.0f;
     const float gateStep = 1.0f / (float) (0.05 * fs);
     const float dcR = 1.0f - (float) (2.0 * 3.14159265358979 * 12.0 / fs);
     for (int i = 0; i < n; ++i)
@@ -892,6 +908,9 @@ void NanoFrogProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         }
         L[i] = x[0]; Rp[i] = x[1];
     }
+    // gate fully shut: drop the (already inaudible) FX state, so nothing
+    // resurfaces with a step when the next note reopens it
+    if (gateWasOpen && gateG <= 0.0f) { modfx.reset(); delay.reset(); reverb.reset(); }
     limiter.process (L, Rp, n, 0.9661f, limOn);
     float peakL = 0.0f, peakR = 0.0f;
     for (int i = 0; i < n; ++i)
@@ -1200,6 +1219,15 @@ void NanoFrogProcessor::setStateInformation (const void* data, int sizeInBytes)
         if (xml->hasTagName (apvts.state.getType()))
         {
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
+            // the project's own user wave / folder (if any) is restored below;
+            // without one, the previous project's bank must not carry over
+            bankCount.store (0);
+            for (auto& nm : bankNames) nm.clear();
+            userDisplayName.clear(); userWavePath.clear(); userFolderPath.clear();
+            {
+                juce::ScopedLock sl (pathLock);
+                pendingFolderRescan.clear();
+            }
             // projects from before VOICE ASSIGN: a polyphony of 1 was the mono voice
             for (auto pre : { "", "t2_" })
             {
@@ -1248,7 +1276,7 @@ void NanoFrogProcessor::setStateInformation (const void* data, int sizeInBytes)
                 if (juce::Base64::convertFromBase64 (mos, b64)
                     && mos.getDataSize() == sizeof (bankBuf[0][0]))
                 {
-                    int inactive = 1 - bankActive.load();
+                    int inactive = inactiveBankForWrite();
                     std::memcpy (bankBuf[inactive][0], mos.getData(), sizeof (bankBuf[0][0]));
                     buildUserMips (bankBuf[inactive][0], bankMip[inactive][0]);
                     bankNames[0] = xml->getStringAttribute ("userWaveName", "Restored wave");
@@ -1464,9 +1492,19 @@ void NanoFrogProcessor::buildUserMips (const float* src, float* dst)
     }
 }
 
+int NanoFrogProcessor::inactiveBankForWrite()
+{
+    // two imports in quick succession: the audio thread may still be reading
+    // the buffer the previous flip retired. Wait for it to pick up the new one
+    // (one block); give up after 100 ms (audio not running: nothing reads it).
+    for (int i = 0; i < 100 && bankSeen.load() != bankActive.load(); ++i)
+        juce::Thread::sleep (1);
+    return 1 - bankActive.load();
+}
+
 bool NanoFrogProcessor::importUserWave (const float* monoSrc, int numFrames, const juce::String& name)
 {
-    int inactive = 1 - bankActive.load();
+    int inactive = inactiveBankForWrite();
     if (! makeSingleCycle (monoSrc, numFrames, bankBuf[inactive][0])) return false;
     buildUserMips (bankBuf[inactive][0], bankMip[inactive][0]);
     bankNames[0] = name;
@@ -1494,7 +1532,7 @@ int NanoFrogProcessor::importUserFolder (const juce::String& folderPath)
     dir.findChildFiles (files, juce::File::findFiles, true, "*.wav;*.aif;*.aiff");
     FileNameCompare cmp;
     files.sort (cmp);
-    int inactive = 1 - bankActive.load();
+    int inactive = inactiveBankForWrite();
     juce::AudioFormatManager fm;
     fm.registerBasicFormats();
     juce::String names[kBankMax];

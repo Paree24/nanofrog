@@ -89,14 +89,22 @@ private:
         if (t > 1.0 - dt) { t = (t - 1.0) / dt; return t * t + t + t + 1.0f; }
         return 0.0f;
     }
+    // gain for a sine partial at pf cycles/sample: fades out over the last 10%
+    // below Nyquist, silent above (it would alias)
+    static float partialGain (double pf)
+    {
+        if (pf >= 0.5) return 0.0f;
+        return pf > 0.45 ? float ((0.5 - pf) / 0.05) : 1.0f;
+    }
 
     float polyBlepSaw (double inc, float shape, float xmod)
     {
         double t = phase;
         float v = float (2.0 * t - 1.0) - float (polyBlep (t, inc));
         // shape adds a mild second-harmonic fold for brightness control (original waveshaping)
-        float shaped = v + xmod * 0.35f * std::sin (float (6.2831853 * t * 2.0));
-        float bright = shape * 0.25f * std::sin (float (6.2831853 * t * 3.0));
+        // (the 2x / 3x sine partials are band-limited: they used to alias above ~7 kHz fundamentals)
+        float shaped = v + xmod * 0.35f * partialGain (2.0 * inc) * std::sin (float (6.2831853 * t * 2.0));
+        float bright = shape * 0.25f * partialGain (3.0 * inc) * std::sin (float (6.2831853 * t * 3.0));
         advancePhase (inc);
         return v * 0.85f + (shaped - v) * 0.5f + bright * 0.3f;
     }
@@ -265,7 +273,15 @@ private:
             float bl = pf > 0.45 ? float ((0.5 - pf) / 0.05) : 1.0f;
             s += bl * level[k] * std::sin (float (TAU * t * ratio[k] + ph[k]));
         }
-        float pulse = (std::fmod (t + pwm * 0.5, 1.0) < 0.5 ? 1.0f : -1.0f);
+        // band-limited (polyBLEP) pulse: a naive square aliased
+        const double tp = std::fmod (t + pwm * 0.5, 1.0);
+        float pulse = (tp < 0.5 ? 1.0f : -1.0f);
+        if (shape > 0.0f)
+        {
+            pulse += polyBlep (tp, inc);
+            double tp2 = tp + 0.5; if (tp2 >= 1.0) tp2 -= 1.0;
+            pulse -= polyBlep (tp2, inc);
+        }
         // XMOD drives a tanh fold; at 0 the wave plays as designed (it used
         // to go through tanh regardless, which squashed every digital wave)
         float folded = xmod > 0.001f ? std::tanh (s * (1.0f + xmod * 2.0f)) : s * 0.8f;
@@ -321,12 +337,30 @@ inline float OscCore::triFold (double freq, float amount)
     if (freq < 0.1) freq = 0.1;
     if (freq > sampleRate * 0.45) freq = sampleRate * 0.45;
     if (amount < 0.0f) amount = 0.0f; if (amount > 1.0f) amount = 1.0f;
-    const double t = phase;
-    float x = float (t < 0.5 ? 4.0 * t - 1.0 : 3.0 - 4.0 * t) * (1.0f + 3.0f * amount);
-    // triangle wave folder: reflect back into -1..1
-    x = std::fmod (x + 1.0f, 4.0f); if (x < 0.0f) x += 4.0f;
-    x = x < 2.0f ? x - 1.0f : 3.0f - x;
-    advancePhase (freq / sampleRate);
+    const double inc = freq / sampleRate;
+    auto fold = [amount] (double t)
+    {
+        float x = float (t < 0.5 ? 4.0 * t - 1.0 : 3.0 - 4.0 * t) * (1.0f + 3.0f * amount);
+        // triangle wave folder: reflect back into -1..1
+        x = std::fmod (x + 1.0f, 4.0f); if (x < 0.0f) x += 4.0f;
+        return x < 2.0f ? x - 1.0f : 3.0f - x;
+    };
+    float x;
+    if (amount <= 0.01f) x = fold (phase);
+    else
+    {
+        // folding adds sharp corners that alias: average 4 points across the
+        // sample period (box-filtered supersampling)
+        x = 0.0f;
+        for (int k = 0; k < 4; ++k)
+        {
+            double tk = phase - inc * (0.375 - 0.25 * k);
+            if (tk < 0.0) tk += 1.0; else if (tk >= 1.0) tk -= 1.0;
+            x += fold (tk);
+        }
+        x *= 0.25f;
+    }
+    advancePhase (inc);
     return x;
 }
 

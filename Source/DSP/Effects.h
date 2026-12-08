@@ -88,7 +88,9 @@ public:
                 float center = 0.45f;
                 float width = 0.08f + depth01 * 0.35f;
                 float fbAmt = depth01 * 0.55f;
-                float cL = center + sL * width, cR = center + sR * width;
+                // the sweep was voiced as raw allpass coefficients at 44.1 kHz:
+                // convert to the same notch frequencies at the running rate
+                float cL = atRate (center + sL * width), cR = atRate (center + sR * width);
                 bufL[pos] = L[i]; bufR[pos] = R[i]; // keep the chorus / flanger line current
                 float yL = L[i] + fbL * fbAmt, yR = R[i] + fbR * fbAmt;
                 for (int s = 0; s < 4; ++s)
@@ -114,6 +116,13 @@ private:
         size_t i1 = (i0 + 1) % b.size();
         float fr = float (rp - std::floor (rp));
         return b[i0] * (1 - fr) + b[i1] * fr;
+    }
+    // first-order allpass coefficient voiced at 44.1 kHz -> same break frequency at fs
+    float atRate (float c) const
+    {
+        if (std::abs (fs - 44100.0) < 1.0) return c;
+        const double t = std::tan (std::atan ((1.0 - c) / (1.0 + c)) * 44100.0 / fs);
+        return (float) ((1.0 - t) / (1.0 + t));
     }
     float allpass (float x, float& s, float c)
     {

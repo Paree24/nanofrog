@@ -68,8 +68,8 @@ public:
         active = false; note = -1; velocity = 0; fade = 1.0f;
         stealing = false; pendingNote = -1; stealGain = 0.0f;
         lfo1MulSm = lfo2MulSm = 0.0f; fmPhase = 0.0f;
-        curFreq1 = curFreq2 = 440.0; hasPitch = false; cutSm = -1.0; ampSm = 0.0; panSmL = panSmR = 0.7f;
-        age = 0; randConst = (float) rand() / RAND_MAX * 2.0f - 1.0f;
+        curFreq1 = curFreq2 = keyFreq1 = keyFreq2 = 440.0; hasPitch = false; cutSm = -1.0; ampSm = 0.0; panSmL = panSmR = 0.7f;
+        age = 0; randConst = rng.nextFloat() * 2.0f - 1.0f;
     }
 
     void noteOn (int midiNote, float vel, const VoiceParams& p, bool /*legato*/)
@@ -88,7 +88,7 @@ public:
     {
         note = midiNote; velocity = vel; active = true; age = 0; fade = 0.0f;
         stealing = false; pendingNote = -1; fmPhase = 0.0f;
-        randConst = (float) rand() / RAND_MAX * 2.0f - 1.0f;
+        randConst = rng.nextFloat() * 2.0f - 1.0f;
         eg1.setParams (p.e1a, p.e1d, p.e1s, p.e1r);
         eg2.setParams (p.e2a, p.e2d, p.e2s, p.e2r);
         eg1.noteOn(); eg2.noteOn();
@@ -100,7 +100,7 @@ public:
         double t = baseFreq (midiNote, p, true);
         // glide from the voice's last pitch; a voice that never sounded has none
         // and starts on its note (not from the 440 Hz placeholder)
-        if (p.portamento <= 0.001f || ! hasPitch) { curFreq1 = t; curFreq2 = baseFreq (midiNote, p, false); }
+        if (p.portamento <= 0.001f || ! hasPitch) { keyFreq1 = t; keyFreq2 = baseFreq (midiNote, p, false); }
         hasPitch = true;
         // sync osc2 to osc1 phase when sync modes enabled
         if (p.oscMod == 2 || p.oscMod == 3)
@@ -126,7 +126,7 @@ public:
     {
         if (! active || stealing) { noteOn (midiNote, vel, p, false); return; }
         note = midiNote;
-        if (p.portamento <= 0.001f) { curFreq1 = baseFreq (midiNote, p, true); curFreq2 = baseFreq (midiNote, p, false); }
+        if (p.portamento <= 0.001f) { keyFreq1 = baseFreq (midiNote, p, true); keyFreq2 = baseFreq (midiNote, p, false); }
         if (retrigger)
         {
             velocity = vel;
@@ -251,20 +251,25 @@ public:
         lfo1MulSm = lfo1RateMul;
         lfo2MulSm = lfo2RateMul;
 
-        double tgt1 = baseFreq (note, p, true) * std::pow (2.0, (bendSemi + o1pitch) / 12.0);
-        double tgt2 = baseFreq (note, p, false) * std::pow (2.0, (bendSemi + o2pitch) / 12.0);
-        // vibrato (mod wheel -> pitch) small
-        double vib = 1.0 + modWheel * p.vibAmt * 0.02 * l2;
-        tgt1 *= vib; tgt2 *= vib;
-        // portamento glide
+        // portamento glides the KEY pitch only; bend, vibrato and patch pitch
+        // modulation are applied after it (through the glide they were
+        // low-passed: vibrato vanished and the wheel crawled)
+        const double key1 = baseFreq (note, p, true), key2 = baseFreq (note, p, false);
         float portaSec = p.portamento * p.portamento * 2.0f;
         if (portaSec > 0.002f)
         {
             double c = std::exp (-1.0 / (portaSec * fs));
-            curFreq1 = curFreq1 * c + tgt1 * (1.0 - c);
-            curFreq2 = curFreq2 * c + tgt2 * (1.0 - c);
+            keyFreq1 = keyFreq1 * c + key1 * (1.0 - c);
+            keyFreq2 = keyFreq2 * c + key2 * (1.0 - c);
         }
-        else { curFreq1 = tgt1; curFreq2 = tgt2; }
+        else { keyFreq1 = key1; keyFreq2 = key2; }
+        // vibrato (mod wheel -> pitch) small
+        double vib = 1.0 + modWheel * p.vibAmt * 0.02 * l2;
+        curFreq1 = keyFreq1 * std::pow (2.0, (bendSemi + o1pitch) / 12.0) * vib;
+        curFreq2 = keyFreq2 * std::pow (2.0, (bendSemi + o2pitch) / 12.0) * vib;
+        // filter key tracking follows the gliding, bent pitch (not the key the glide is heading to)
+        const float glideSemi = key1 > 0.0 ? float (12.0 * std::log2 (keyFreq1 / key1)) : 0.0f;
+        const float filtKeyTrack = ((float) note + glideSemi + bendSemi - 60.0f) / 48.0f;
 
         // OSC1 CONTROL 1/2 per-wave behavior (hardware-faithful):
         // SAW: C1 morphs toward octave-up saw; SQUARE: C1 = pulse width
@@ -336,14 +341,24 @@ public:
             // two taps, symmetric detune around center (independent phases)
             double uA = std::pow (2.0, -p.detune * 25.0 / 1200.0);
             double uB = std::pow (2.0, p.detune * 25.0 / 1200.0);
-            double prevPh = osc1.getPhase();
+            double prevPh = osc1.getPhase(), prevPhB = osc1b.getPhase();
             float a1 = renderO1 (osc1, curFreq1 * uA * fmMul);
             float b1 = renderO1 (osc1b, curFreq1 * uB * fmMul);
             s1 = 0.5f * (a1 + b1);
             float a2 = renderO2 (osc2, curFreq2 * uA);
             float b2 = renderO2 (osc2b, curFreq2 * uB);
             s2 = 0.5f * (a2 + b2);
-            if (syncOn) s2 = syncBlep (s2, osc1.getPhase() < prevPh, curFreq1 * uA * fmMul, curFreq2 * uA, true);
+            if (syncOn)
+            {
+                // each OSC2 tap is reset by its own OSC1 tap (tap B used to follow
+                // tap A's wraps, so its sync timbre ignored its own detune)
+                s2 = syncBlep (s2, osc1.getPhase() < prevPh, curFreq1 * uA * fmMul, curFreq2 * uA, false);
+                if (osc1b.getPhase() < prevPhB)
+                {
+                    const double inc1 = curFreq1 * uB * fmMul / fs, inc2 = curFreq2 * uB / fs;
+                    osc2b.setPhase ((inc1 > 1.0e-9 ? juce_clamp01 (osc1b.getPhase() / inc1) : 0.0) * inc2);
+                }
+            }
         }
         else
         {
@@ -367,17 +382,19 @@ public:
         double c2 = std::exp (-1.0 / (0.008 * fs));
         if (cutSm < 0.0) cutSm = p.filtCut;
         cutSm = cutSm * c2 + (double) p.filtCut * (1.0 - c2);
-        float cutNorm = clamp01 (float (cutSm) + e1 * p.filtEnv + cutAdd + keyTrack * p.filtKey * 0.5f);
+        float cutNorm = clamp01 (float (cutSm) + e1 * p.filtEnv + cutAdd + filtKeyTrack * p.filtKey * 0.5f);
         float reso = clamp01 (p.filtRes + resAdd);
         float cutHz = 40.0f * std::pow (450.0f, cutNorm); // 40..18000
         float f = filt.process (p.filtType, cutHz, reso, mixed);
 
         // amp: env2 * level * velocity * mod
         float velGain = 1.0f - p.ampVel * (1.0f - velocity);
-        float ag = clamp01 (p.ampLevel * velGain + ampAdd) * e2;
+        // only level / velocity / patch mod are smoothed (5 ms); EG2 itself
+        // goes straight through so fast attacks and plucks keep their snap
+        float ag = clamp01 (p.ampLevel * velGain + ampAdd);
         double ac = std::exp (-1.0 / (0.005 * fs));
         ampSm = ampSm * ac + ag * (1.0 - ac);
-        float a = f * float (ampSm);
+        float a = f * float (ampSm) * e2;
         if (p.ampDist) a = std::tanh (a * (1.0f + p.ampDrive * 6.0f)) * 0.8f;
 
         float pan = clamp11 (p.ampPan + panAdd);
@@ -453,6 +470,8 @@ private:
     float pendingVel = 0.0f, stealGain = 0.0f;
     bool hasPitch = false; // curFreq1/2 hold a played note's pitch (glide start)
     double curFreq1 = 440, curFreq2 = 440, cutSm = -1.0, ampSm = 0; // cutSm: smoothed CUTOFF knob (0..1, -1 = snap)
+    double keyFreq1 = 440, keyFreq2 = 440; // the key pitch, glided by PORTAMENTO (modulation goes on top)
+    juce::Random rng;                      // per voice: never glibc rand() on the audio thread
     float panSmL = 0.7f, panSmR = 0.7f;
     long age = 0;
     float unisonCents = 0.0f, unisonGain = 1.0f; // Unison stack offset / level share

@@ -175,6 +175,7 @@ private:
     float bendSemi = 0.0f, modWheel = 0.0f, sustainPedal = 0.0f;
     int sustainHeld[128] = { 0 };
     ModFx modfx; TempoDelay delay; TwoBandEq eq;
+    juce::Random arpRng; // arp RANDOM order (never glibc rand() on the audio thread)
     DriveFx drive; SatFx sat; ModVerb reverb; // extensions (see Effects.h)
     bool reverbWasOn = false;
     std::atomic<float> meterL { 0.0f }, meterR { 0.0f };
@@ -188,6 +189,10 @@ private:
     juce::String bankNames[kBankMax];
     std::atomic<int> bankActive { 0 };
     std::atomic<int> bankCount { 0 };
+    std::atomic<int> bankSeen { 0 };   // the bank the audio thread last picked up
+    // message thread: before writing the inactive bank buffer, wait (briefly)
+    // until the audio thread has moved off it after the previous flip
+    int inactiveBankForWrite();
     juce::String userDisplayName;   // folder name or file name (message thread)
     juce::String userWavePath;      // remembered single-file path (message thread)
     juce::String userFolderPath;    // remembered folder path (message thread)
